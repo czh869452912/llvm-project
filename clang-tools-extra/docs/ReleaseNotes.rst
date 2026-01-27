@@ -216,6 +216,11 @@ New checks
   Flags coroutines that suspend while a lock guard is in scope at the
   suspension point.
 
+- New :doc:`embedded-strict-conversion
+  <clang-tidy/checks/embedded/strict-conversion>` check.
+
+  FIXME: add release notes.
+
 - New :doc:`hicpp-ignored-remove-result
   <clang-tidy/checks/hicpp/ignored-remove-result>` check.
 
