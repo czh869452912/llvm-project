@@ -24,8 +24,10 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "clang/AST/ASTTypeTraits.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/ParentMap.h"
+#include "clang/AST/ParentMapContext.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/StaticAnalyzer/Checkers/BuiltinCheckerRegistration.h"
 #include "clang/StaticAnalyzer/Core/BugReporter/BugType.h"
@@ -101,6 +103,8 @@ class SignExtensionLossChecker
   // Bug type
   const BugType SignExtensionLossBugType{this, "Sign Extension Loss",
                                          "Type Conversion Error"};
+  const BugType SignExtensionLossLiteralBugType{
+      this, "Sign Extension Loss (Literal Operation)", "Type Conversion Error"};
 
 public:
   // Checker callbacks
@@ -122,6 +126,12 @@ private:
   void reportBug(const Expr *E, CheckerContext &C,
                  const WidenedValueState &State, QualType DestType,
                  StringRef ExtraInfo = "") const;
+  void reportLiteralBug(const Expr *E, CheckerContext &C,
+                        const WidenedValueState &State, QualType DestType,
+                        StringRef OpKind) const;
+  bool isIntegerLiteralOperation(const CastExpr *Cast, CheckerContext &C,
+                                 StringRef &OpKind) const;
+  bool isIntegerLiteralExpr(const Expr *E) const;
   bool findWideningCastInExpr(const Expr *E, CheckerContext &C,
                               WidenedValueState &Out) const;
   const WidenedValueState *lookupWidenedState(ProgramStateRef State,
@@ -650,6 +660,12 @@ void SignExtensionLossChecker::detectSignExtensionLoss(
   if (IntermediateWidth <= OriginalWidth)
     return;
 
+  StringRef OpKind;
+  if (isIntegerLiteralOperation(Cast, C, OpKind)) {
+    reportLiteralBug(Cast, C, *WVS, DestType, OpKind);
+    return;
+  }
+
   // Report the bug!
   reportBug(Cast, C, *WVS, DestType);
 }
@@ -688,6 +704,129 @@ void SignExtensionLossChecker::reportBug(const Expr *E, CheckerContext &C,
   Report->addRange(E->getSourceRange());
 
   C.emitReport(std::move(Report));
+}
+
+void SignExtensionLossChecker::reportLiteralBug(
+    const Expr *E, CheckerContext &C, const WidenedValueState &State,
+    QualType DestType, StringRef OpKind) const {
+  ExplodedNode *ErrNode = C.generateNonFatalErrorNode();
+  if (!ErrNode)
+    return;
+
+  QualType OrigType = State.getOriginalType();
+  ASTContext &Ctx = C.getASTContext();
+  uint64_t OrigWidth = Ctx.getTypeSize(OrigType);
+
+  SmallString<256> Msg;
+  llvm::raw_svector_ostream OS(Msg);
+
+  OS << "suspected sign extension loss in " << OpKind
+     << ": value was widened from " << OrigType.getAsString() << " ("
+     << OrigWidth << "-bit) to unsigned type, then converted to "
+     << DestType.getAsString() << "; if the original value may represent "
+     << "signed data, cast to signed type first (e.g., int" << OrigWidth
+     << "_t)";
+
+  auto Report = std::make_unique<PathSensitiveBugReport>(
+      SignExtensionLossLiteralBugType, OS.str(), ErrNode);
+  Report->addRange(E->getSourceRange());
+
+  C.emitReport(std::move(Report));
+}
+
+bool SignExtensionLossChecker::isIntegerLiteralExpr(const Expr *E) const {
+  const Expr *Cur = ignoreWrappers(E);
+  if (!Cur)
+    return false;
+
+  while (Cur) {
+    Cur = Cur->IgnoreParenImpCasts();
+    if (const auto *CE = dyn_cast<CastExpr>(Cur)) {
+      Cur = ignoreWrappers(CE->getSubExpr());
+      continue;
+    }
+    if (const auto *UO = dyn_cast<UnaryOperator>(Cur)) {
+      UnaryOperatorKind Op = UO->getOpcode();
+      if (Op == UO_Plus || Op == UO_Minus || Op == UO_Not || Op == UO_LNot) {
+        Cur = ignoreWrappers(UO->getSubExpr());
+        continue;
+      }
+    }
+    break;
+  }
+
+  return isa<IntegerLiteral>(Cur) || isa<CharacterLiteral>(Cur) ||
+         isa<CXXBoolLiteralExpr>(Cur);
+}
+
+bool SignExtensionLossChecker::isIntegerLiteralOperation(
+    const CastExpr *Cast, CheckerContext &C, StringRef &OpKind) const {
+  ASTContext &Ctx = C.getASTContext();
+  DynTypedNode Node = DynTypedNode::create(*Cast);
+
+  for (unsigned Depth = 0; Depth < 10; ++Depth) {
+    auto Parents = Ctx.getParents(Node);
+    if (Parents.empty())
+      break;
+
+    const DynTypedNode &Parent = Parents[0];
+
+    if (const auto *CAO = Parent.get<CompoundAssignOperator>()) {
+      if (isIntegerLiteralExpr(CAO->getRHS())) {
+        OpKind = "compound assignment with integer literal";
+        return true;
+      }
+      return false;
+    }
+
+    if (const auto *BO = Parent.get<BinaryOperator>()) {
+      if (BO->isAssignmentOp())
+        return false;
+
+      if (isIntegerLiteralExpr(BO->getLHS()) ||
+          isIntegerLiteralExpr(BO->getRHS())) {
+        if (BO->isComparisonOp())
+          OpKind = "comparison with integer literal";
+        else if (BO->isShiftOp())
+          OpKind = "shift with integer literal";
+        else if (BO->isAdditiveOp() || BO->isMultiplicativeOp())
+          OpKind = "arithmetic with integer literal";
+        else if (BO->isBitwiseOp())
+          OpKind = "bitwise op with integer literal";
+        else if (BO->isLogicalOp())
+          OpKind = "logical op with integer literal";
+        else
+          OpKind = "binary op with integer literal";
+        return true;
+      }
+      return false;
+    }
+
+    if (const auto *UO = Parent.get<UnaryOperator>()) {
+      if (UO->isIncrementDecrementOp()) {
+        OpKind = "increment/decrement";
+        return true;
+      }
+      return false;
+    }
+
+    if (Parent.get<ParenExpr>() || Parent.get<ImplicitCastExpr>() ||
+        Parent.get<ExprWithCleanups>() ||
+        Parent.get<MaterializeTemporaryExpr>() ||
+        Parent.get<CXXBindTemporaryExpr>() || Parent.get<CStyleCastExpr>()) {
+      Node = Parent;
+      continue;
+    }
+
+    if (Parent.get<Expr>()) {
+      Node = Parent;
+      continue;
+    }
+
+    break;
+  }
+
+  return false;
 }
 
 bool SignExtensionLossChecker::findWideningCastInExpr(
