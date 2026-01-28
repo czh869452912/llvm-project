@@ -123,6 +123,8 @@ def FuchsiaAlpha : Package<"fuchsia">, ParentPackage<Alpha>;
 def WebKit : Package<"webkit">;
 def WebKitAlpha : Package<"webkit">, ParentPackage<Alpha>;
 
+def Embedded : Package<"embedded">;
+
 //===----------------------------------------------------------------------===//
 // Core Checkers.
 //===----------------------------------------------------------------------===//
@@ -1771,3 +1773,29 @@ def UncountedLocalVarsChecker : Checker<"UncountedLocalVarsChecker">,
   Documentation<HasDocumentation>;
 
 } // end alpha.webkit
+
+//===----------------------------------------------------------------------===//
+// Embedded Checkers.
+//===----------------------------------------------------------------------===//
+
+let ParentPackage = Embedded in {
+
+def SignExtensionLossChecker : Checker<"SignExtensionLoss">,
+  HelpText<"Detects sign extension loss in type conversion chains "
+           "(uint_small -> uint_large -> signed/float) across functions "
+           "and translation units">,
+  CheckerOptions<[
+    CmdLineOption<Boolean,
+                  "CheckGlobalVariables",
+                  "Enable checking of global variable conversions across TUs",
+                  "true",
+                  Released>,
+    CmdLineOption<Boolean,
+                  "CheckFunctionReturns",
+                  "Enable checking of function return value conversions",
+                  "true",
+                  Released>
+  ]>,
+  Documentation<NotDocumented>;
+
+} // end embedded
