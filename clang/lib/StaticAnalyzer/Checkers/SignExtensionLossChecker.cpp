@@ -1,4 +1,4 @@
-//===-- SignExtensionLossChecker.cpp ----------------------------*- C++ -*-===//
+﻿//===-- SignExtensionLossChecker.cpp ----------------------------*- C++ -*-===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -12,7 +12,7 @@
 // the original value may have represented a signed quantity.
 //
 // Pattern detected:
-//   uint_small → uint_large → signed/float  (DANGEROUS)
+//   uint_small 芒鈥?uint_large 芒鈥?signed/float  (DANGEROUS)
 //
 // Example:
 //   uint16_t a = -1;  // 0xFFFF
@@ -24,7 +24,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "clang/AST/ExprCXX.h"
 #include "clang/AST/ParentMap.h"
+#include "clang/Basic/SourceManager.h"
 #include "clang/StaticAnalyzer/Checkers/BuiltinCheckerRegistration.h"
 #include "clang/StaticAnalyzer/Core/BugReporter/BugType.h"
 #include "clang/StaticAnalyzer/Core/Checker.h"
@@ -33,9 +35,20 @@
 #include "clang/StaticAnalyzer/Core/PathSensitive/CheckerContext.h"
 #include "clang/StaticAnalyzer/Core/PathSensitive/ProgramState.h"
 #include "clang/StaticAnalyzer/Core/PathSensitive/SymbolManager.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace clang;
 using namespace ento;
+
+#ifndef SIGNEXTLOSS_DEBUG
+#define SIGNEXTLOSS_DEBUG 0
+#endif
+
+#define SIGNEXTLOSS_DEBUG_STREAM()                                             \
+  for (bool _signext_debug_once = SIGNEXTLOSS_DEBUG; _signext_debug_once;       \
+       _signext_debug_once = false)                                            \
+  llvm::errs()
+
 
 namespace {
 
@@ -109,6 +122,15 @@ private:
   void reportBug(const Expr *E, CheckerContext &C,
                  const WidenedValueState &State, QualType DestType,
                  StringRef ExtraInfo = "") const;
+  bool findWideningCastInExpr(const Expr *E, CheckerContext &C,
+                              WidenedValueState &Out) const;
+  const WidenedValueState *lookupWidenedState(ProgramStateRef State,
+                                              const MemRegion *Region) const;
+  struct ReferencedVarInfo {
+    const VarDecl *VD = nullptr;
+    bool IsSubscriptOrMember = false;
+  };
+  ReferencedVarInfo getReferencedVarInfo(const Expr *E) const;
 
   // Type checking helpers
   bool isUnsignedIntegerType(QualType T) const {
@@ -122,17 +144,70 @@ private:
   bool isWideningConversion(QualType From, QualType To, ASTContext &Ctx) const {
     return Ctx.getTypeSize(To) > Ctx.getTypeSize(From);
   }
+
+  // Expression unwrapping helper
+  const Expr *ignoreWrappers(const Expr *E) const {
+    if (!E)
+      return nullptr;
+
+    const Expr *Current = E;
+    const Expr *Last = nullptr;
+    while (Current != Last) {
+      Last = Current;
+      Current = Current->IgnoreParenImpCasts();
+      if (const auto *EWC = dyn_cast<ExprWithCleanups>(Current)) {
+        Current = EWC->getSubExpr();
+      } else if (const auto *C = dyn_cast<ConstantExpr>(Current)) {
+        Current = C->getSubExpr();
+      } else if (const auto *GSE = dyn_cast<GenericSelectionExpr>(Current)) {
+        if (GSE->isResultDependent())
+          break;
+        Current = GSE->getResultExpr();
+      }
+    }
+    return Current;
+  }
+
+  // Wrapper stripper that preserves implicit casts (needed for implicit
+  // widening detection).
+  const Expr *ignoreWrappersKeepCasts(const Expr *E) const {
+    if (!E)
+      return nullptr;
+
+    const Expr *Current = E;
+    const Expr *Last = nullptr;
+    while (Current != Last) {
+      Last = Current;
+      Current = Current->IgnoreParens();
+      if (const auto *EWC = dyn_cast<ExprWithCleanups>(Current)) {
+        Current = EWC->getSubExpr();
+      } else if (const auto *C = dyn_cast<ConstantExpr>(Current)) {
+        Current = C->getSubExpr();
+      } else if (const auto *GSE = dyn_cast<GenericSelectionExpr>(Current)) {
+        if (GSE->isResultDependent())
+          break;
+        Current = GSE->getResultExpr();
+      }
+    }
+    return Current;
+  }
 };
 
 } // end anonymous namespace
 
 // Register the state with ProgramState
-// Map 1: SymbolRef → WidenedValueState (Tracks values in registers/expressions)
+// Map 1: SymbolRef 芒鈥?WidenedValueState (Tracks values in registers/expressions)
 REGISTER_MAP_WITH_PROGRAMSTATE(WidenedValues, SymbolRef, WidenedValueState)
-// Map 2: const MemRegion * → WidenedValueState (Tracks values in memory i.e.
+// Map 2: const MemRegion * 芒鈥?WidenedValueState (Tracks values in memory i.e.
 // variables)
 REGISTER_MAP_WITH_PROGRAMSTATE(WidenedRegions, const MemRegion *,
                                WidenedValueState)
+// Map 3: const VarDecl * -> WidenedValueState (Tracks if a base var has *any*
+// widened element/member)
+REGISTER_MAP_WITH_PROGRAMSTATE(WidenedBaseVars, const VarDecl *,
+                               WidenedValueState)
+// Map 4: const VarDecl * -> WidenedValueState (Tracks exact variable widening)
+REGISTER_MAP_WITH_PROGRAMSTATE(WidenedVars, const VarDecl *, WidenedValueState)
 
 //===----------------------------------------------------------------------===//
 // Callback Implementations
@@ -151,6 +226,14 @@ void SignExtensionLossChecker::checkPostStmt(const CastExpr *Cast,
 // checkPreStmt<CastExpr> - Detect sign extension loss
 void SignExtensionLossChecker::checkPreStmt(const CastExpr *Cast,
                                             CheckerContext &C) const {
+  {
+    const SourceManager &SM = C.getSourceManager();
+    unsigned Line = SM.getSpellingLineNumber(Cast->getExprLoc());
+    unsigned Col = SM.getSpellingColumnNumber(Cast->getExprLoc());
+    SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkPreStmt @"
+                 << Line << ":" << Col << " kind="
+                 << Cast->getCastKindName() << "\n";
+  }
   // Only check integral casts and integral-to-floating
   CastKind CK = Cast->getCastKind();
   if (CK != CK_IntegralCast && CK != CK_IntegralToFloating)
@@ -162,9 +245,12 @@ void SignExtensionLossChecker::checkPreStmt(const CastExpr *Cast,
 // checkBind - Track assignments to memory (variables, array elements, etc.)
 void SignExtensionLossChecker::checkBind(SVal Loc, SVal Val, const Stmt *S,
                                          CheckerContext &C) const {
+  SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind enter\n";
   const MemRegion *TargetRegion = Loc.getAsRegion();
-  if (!TargetRegion)
+  if (!TargetRegion) {
+    SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: no TargetRegion\n";
     return;
+  }
 
   // We are storing 'Val' into 'Region'.
   // If 'Val' is significantly widened, we should mark 'Region' as holding a
@@ -177,21 +263,29 @@ void SignExtensionLossChecker::checkBind(SVal Loc, SVal Val, const Stmt *S,
   const WidenedValueState *WVS = nullptr;
   WidenedValueState TempWVS = WidenedValueState::getWidened(
       QualType(), SourceLocation()); // Placeholder
+  const Expr *TargetExpr = nullptr;
+  const Expr *SourceExpr = nullptr;
 
   // 1. Try Symbol
   if (SymbolRef Sym = Val.getAsSymbol()) {
     WVS = State->get<WidenedValues>(Sym);
+    if (WVS)
+      SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: WVS from symbol\n";
   }
 
-  // 2. If no symbol state, inspect AST
+  // 2. Inspect AST to find source/target expressions
   // checkBind doesn't always provide the specific expression, but 'S' is the
   // statement.
-  if (!WVS && S) {
-    const Expr *SourceExpr = nullptr;
-
+  if (S) {
+    const SourceManager &SM = C.getSourceManager();
+    unsigned StmtLine = SM.getSpellingLineNumber(S->getBeginLoc());
+    unsigned StmtCol = SM.getSpellingColumnNumber(S->getBeginLoc());
     if (const auto *BO = dyn_cast<BinaryOperator>(S)) {
       if (BO->isAssignmentOp()) {
+        TargetExpr = BO->getLHS();
         SourceExpr = BO->getRHS();
+        SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: assignment @"
+                     << StmtLine << ":" << StmtCol << "\n";
       }
     } else if (const auto *DS = dyn_cast<DeclStmt>(S)) {
       if (const auto *VR = TargetRegion->getAs<VarRegion>()) {
@@ -200,67 +294,87 @@ void SignExtensionLossChecker::checkBind(SVal Loc, SVal Val, const Stmt *S,
         if (VD && VD->hasInit() &&
             std::find(DS->decl_begin(), DS->decl_end(), VD) != DS->decl_end()) {
           SourceExpr = VD->getInit();
+          SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: decl init @"
+                       << StmtLine << ":" << StmtCol << "\n";
         }
       }
     }
+  }
 
-    if (SourceExpr) {
-      SourceExpr = SourceExpr->IgnoreParens();
+  // 3. If no symbol state, inspect AST to infer widening
+  if (!WVS && SourceExpr) {
+    // Case A: Widening Cast Detection (explicit or implicit)
+    if (findWideningCastInExpr(SourceExpr, C, TempWVS)) {
+      WVS = &TempWVS;
+      SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: widening cast in expr\n";
+    }
 
-      // Case A: Widening Cast Detection
-      // Traverse down the cast chain to find an IntegralCast
-      const Expr *CurrentE = SourceExpr;
-      while (const auto *CE = dyn_cast<CastExpr>(CurrentE)) {
-        if (CE->getCastKind() == CK_IntegralCast) {
-          QualType SrcT = CE->getSubExpr()->getType().getCanonicalType();
-          QualType DstT = CE->getType().getCanonicalType();
-          ASTContext &Ctx = C.getASTContext();
-
-          if (isUnsignedIntegerType(SrcT) && isUnsignedIntegerType(DstT) &&
-              isWideningConversion(SrcT, DstT, Ctx)) {
-            // Found a widening cast!
-            TempWVS = WidenedValueState::getWidened(SrcT, CE->getExprLoc());
-            WVS = &TempWVS;
-            break; // Found it, stop looking
-          }
-        }
-
-        // Continue peeling
-        CurrentE = CE->getSubExpr()->IgnoreParens();
+    // Case B: Propagation from another Region (e.g., c = b)
+    if (!WVS) {
+      // Unwrap Casts (including LValueToRValue) to find the base LValue
+      const Expr *Inner = ignoreWrappers(SourceExpr);
+      while (const auto *CE = dyn_cast<CastExpr>(Inner)) {
+        Inner = ignoreWrappers(CE->getSubExpr());
       }
 
-      // Case B: Propagation from another Region (e.g., c = b)
-      if (!WVS) {
-        // Unwrap Casts (including LValueToRValue) to find the base LValue
-        const Expr *Inner = SourceExpr;
-        while (const auto *CE = dyn_cast<CastExpr>(Inner)) {
-          Inner = CE->getSubExpr()->IgnoreParens();
+      if (const auto *DR = dyn_cast<DeclRefExpr>(Inner)) {
+        SVal SourceLVal = C.getSVal(DR); // Get location of variable
+        if (const MemRegion *SrcReg = SourceLVal.getAsRegion()) {
+          WVS = lookupWidenedState(State, SrcReg);
+          if (WVS)
+            SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: WVS from SrcReg\n";
         }
-
-        if (const auto *DR = dyn_cast<DeclRefExpr>(Inner)) {
-          SVal SourceLVal = C.getSVal(DR); // Get location of variable
-          if (const MemRegion *SrcReg = SourceLVal.getAsRegion()) {
-            WVS = State->get<WidenedRegions>(SrcReg);
-          }
-        } else if (const auto *LValExpr = dyn_cast<Expr>(Inner)) {
-          // Try general expression (e.g. array access)
-          // Use SVal to get region
-          SVal SourceLVal = C.getSVal(LValExpr);
-          if (const MemRegion *SrcReg = SourceLVal.getAsRegion()) {
-            WVS = State->get<WidenedRegions>(SrcReg);
-          }
+      } else if (const auto *LValExpr = dyn_cast<Expr>(Inner)) {
+        // Try general expression (e.g. array access)
+        // Use SVal to get region
+        SVal SourceLVal = C.getSVal(LValExpr);
+        if (const MemRegion *SrcReg = SourceLVal.getAsRegion()) {
+          WVS = lookupWidenedState(State, SrcReg);
+          if (WVS)
+            SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: WVS from LValExpr\n";
         }
       }
     }
   }
 
   if (WVS) {
+    SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: store WVS to TargetRegion\n";
     // Value is widened, propagate to the region
     State = State->set<WidenedRegions>(TargetRegion, *WVS);
+
+    // If we are writing through a subscript/member, also tag the base var
+    // conservatively.
+    ReferencedVarInfo LHSInfo;
+    if (TargetExpr) {
+      LHSInfo = getReferencedVarInfo(TargetExpr);
+    } else if (const auto *VR = TargetRegion->getAs<VarRegion>()) {
+      LHSInfo.VD = VR->getDecl();
+      LHSInfo.IsSubscriptOrMember = false;
+    }
+
+    if (LHSInfo.VD) {
+      if (LHSInfo.IsSubscriptOrMember) {
+        State = State->set<WidenedBaseVars>(LHSInfo.VD, *WVS);
+        SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: set WidenedBaseVars\n";
+      } else {
+        State = State->set<WidenedVars>(LHSInfo.VD, *WVS);
+        SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: set WidenedVars\n";
+      }
+      SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: LHS base var = "
+                   << LHSInfo.VD->getName() << "\n";
+    }
+
   } else {
     // Value is not known to be widened. Overwrite with clean state.
     if (State->contains<WidenedRegions>(TargetRegion)) {
       State = State->remove<WidenedRegions>(TargetRegion);
+    }
+    if (const auto *VR = TargetRegion->getAs<VarRegion>()) {
+      const VarDecl *VD = VR->getDecl();
+      if (VD && State->contains<WidenedVars>(VD)) {
+        State = State->remove<WidenedVars>(VD);
+        SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] checkBind: remove WidenedVars\n";
+      }
     }
   }
 
@@ -322,7 +436,51 @@ void SignExtensionLossChecker::checkDeadSymbols(SymbolReaper &SymReaper,
   auto MapRegions = State->get<WidenedRegions>();
   for (auto [Region, WVS] : MapRegions) {
     if (!SymReaper.isLiveRegion(Region)) {
-      State = State->remove<WidenedRegions>(Region);
+      // PROTECT GLOBALS:
+      // Don't remove state for globals just because they don't appear in
+      // the current stack frame analysis. They persist.
+      const MemSpaceRegion *MS = Region->getMemorySpace();
+      bool IsGlobal =
+          isa<GlobalsSpaceRegion>(MS) || isa<StackArgumentsSpaceRegion>(MS);
+
+      if (!IsGlobal) {
+        if (const auto *VR = dyn_cast<VarRegion>(Region)) {
+          if (VR->getDecl()->hasGlobalStorage())
+            IsGlobal = true;
+        }
+      }
+
+      if (!IsGlobal) {
+        State = State->remove<WidenedRegions>(Region);
+      }
+    }
+  }
+
+  // Clean up WidenedVars / WidenedBaseVars (VarDecls)
+  const LocationContext *LCtx = SymReaper.getLocationContext();
+  if (LCtx) {
+    auto VarMap = State->get<WidenedVars>();
+    for (auto [VD, WVS] : VarMap) {
+      if (!VD || VD->hasGlobalStorage())
+        continue;
+      Loc VarLoc = C.getStoreManager().getLValueVar(VD, LCtx);
+      if (const MemRegion *Region = VarLoc.getAsRegion()) {
+        if (!SymReaper.isLiveRegion(Region)) {
+          State = State->remove<WidenedVars>(VD);
+        }
+      }
+    }
+
+    auto BaseMap = State->get<WidenedBaseVars>();
+    for (auto [VD, WVS] : BaseMap) {
+      if (!VD || VD->hasGlobalStorage())
+        continue;
+      Loc VarLoc = C.getStoreManager().getLValueVar(VD, LCtx);
+      if (const MemRegion *Region = VarLoc.getAsRegion()) {
+        if (!SymReaper.isLiveRegion(Region)) {
+          State = State->remove<WidenedBaseVars>(VD);
+        }
+      }
     }
   }
 
@@ -363,7 +521,7 @@ void SignExtensionLossChecker::trackWideningCast(const CastExpr *Cast,
   QualType DestType = Cast->getType().getCanonicalType();
   ASTContext &Ctx = C.getASTContext();
 
-  // Only track: unsigned → unsigned widening
+  // Only track: unsigned 芒鈥?unsigned widening
   if (!isUnsignedIntegerType(SourceType) || !isUnsignedIntegerType(DestType))
     return;
 
@@ -386,20 +544,34 @@ void SignExtensionLossChecker::trackWideningCast(const CastExpr *Cast,
 
 void SignExtensionLossChecker::detectSignExtensionLoss(
     const CastExpr *Cast, CheckerContext &C) const {
+  const SourceManager &SM = C.getSourceManager();
+  unsigned Line = SM.getSpellingLineNumber(Cast->getExprLoc());
+  unsigned Col = SM.getSpellingColumnNumber(Cast->getExprLoc());
+  SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect enter @"
+               << Line << ":" << Col << " kind="
+               << Cast->getCastKindName() << "\n";
 
   QualType DestType = Cast->getType().getCanonicalType();
 
   // We're only interested in conversions to signed or float types
-  if (!isSignedOrFloatType(DestType))
+  if (!isSignedOrFloatType(DestType)) {
+    SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect: dest type not signed/float\n";
     return;
+  }
 
   // Get the source expression and its type
   const Expr *SourceExpr = Cast->getSubExpr()->IgnoreParenImpCasts();
   QualType SourceType = SourceExpr->getType().getCanonicalType();
 
   // Source must be unsigned integer
-  if (!isUnsignedIntegerType(SourceType))
+  if (!isUnsignedIntegerType(SourceType)) {
+    SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect: source not unsigned ("
+                 << SourceType.getAsString() << ")\n";
     return;
+  }
+
+  SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect: src=" << SourceType.getAsString()
+               << " dst=" << DestType.getAsString() << "\n";
 
   ProgramStateRef State = C.getState();
   const WidenedValueState *WVS = nullptr;
@@ -409,29 +581,61 @@ void SignExtensionLossChecker::detectSignExtensionLoss(
   SymbolRef SourceSym = SourceVal.getAsSymbol();
   if (SourceSym) {
     WVS = State->get<WidenedValues>(SourceSym);
+    if (WVS)
+      SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect: WVS from symbol\n";
   }
 
   // 2. If no symbol state, try to find state through the Region (Variable)
   //    This handles cases like 'uint32_t b = ...; int32_t c = b;' where 'b'
   //    might not have a symbol but tracks the region.
   if (!WVS) {
-    if (const auto *DR = dyn_cast<DeclRefExpr>(SourceExpr)) {
-      if (const auto *VD = dyn_cast<VarDecl>(DR->getDecl())) {
-        const LocationContext *LCtx = C.getLocationContext();
-        Loc VarLoc = C.getStoreManager().getLValueVar(VD, LCtx);
-        if (const MemRegion *Region = VarLoc.getAsRegion()) {
-          WVS = State->get<WidenedRegions>(Region);
+    const MemRegion *Region = SourceVal.getAsRegion();
+    if (!Region) {
+      if (const auto *DR = dyn_cast<DeclRefExpr>(SourceExpr)) {
+        if (const auto *VD = dyn_cast<VarDecl>(DR->getDecl())) {
+          const LocationContext *LCtx = C.getLocationContext();
+          Loc VarLoc = C.getStoreManager().getLValueVar(VD, LCtx);
+          Region = VarLoc.getAsRegion();
         }
       }
-    } else if (const auto *LValue = dyn_cast<Expr>(SourceExpr)) {
-      // General LValue case (e.g. array element)
-      // SourceExpr is already stripped of ImplicitCasts (including
-      // LValueToRValue), so we can directly evaluate it to get the Region
-      // (LValue).
-      SVal LocVal = C.getSVal(SourceExpr);
-      if (const MemRegion *Region = LocVal.getAsRegion()) {
-        WVS = State->get<WidenedRegions>(Region);
+    }
+
+    if (Region) {
+      WVS = lookupWidenedState(State, Region);
+      if (WVS)
+        SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect: WVS from region\n";
+
+      // If we couldn't find a region-based state, try looking up the stored
+      // value's symbol.
+      if (!WVS) {
+        if (auto LocVal = SourceVal.getAs<Loc>()) {
+          SVal StoredVal = State->getSVal(*LocVal, SourceType);
+          if (SymbolRef StoredSym = StoredVal.getAsSymbol()) {
+            WVS = State->get<WidenedValues>(StoredSym);
+            if (WVS)
+              SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect: WVS from stored symbol\n";
+          }
+        }
       }
+    }
+  }
+
+  if (!WVS) {
+    ReferencedVarInfo Info = getReferencedVarInfo(SourceExpr);
+    if (Info.VD) {
+      if (const WidenedValueState *VarWVS = State->get<WidenedVars>(Info.VD)) {
+        WVS = VarWVS;
+        SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect: WVS from WidenedVars\n";
+      } else if (Info.IsSubscriptOrMember) {
+        WVS = State->get<WidenedBaseVars>(Info.VD);
+        if (WVS)
+          SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect: WVS from WidenedBaseVars\n";
+      }
+      SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect: base var = "
+                   << Info.VD->getName() << " sub/member="
+                   << (Info.IsSubscriptOrMember ? "Y" : "N") << "\n";
+    } else {
+      SIGNEXTLOSS_DEBUG_STREAM() << "[SignExtLoss] detect: base var not found\n";
     }
   }
 
@@ -484,6 +688,88 @@ void SignExtensionLossChecker::reportBug(const Expr *E, CheckerContext &C,
   Report->addRange(E->getSourceRange());
 
   C.emitReport(std::move(Report));
+}
+
+bool SignExtensionLossChecker::findWideningCastInExpr(
+    const Expr *E, CheckerContext &C, WidenedValueState &Out) const {
+  const Expr *Current = ignoreWrappersKeepCasts(E);
+  ASTContext &Ctx = C.getASTContext();
+
+  while (Current) {
+    if (const auto *CE = dyn_cast<CastExpr>(Current)) {
+      if (CE->getCastKind() == CK_IntegralCast) {
+        QualType SrcT = CE->getSubExpr()->getType().getCanonicalType();
+        QualType DstT = CE->getType().getCanonicalType();
+
+        if (isUnsignedIntegerType(SrcT) && isUnsignedIntegerType(DstT) &&
+            isWideningConversion(SrcT, DstT, Ctx)) {
+          Out = WidenedValueState::getWidened(SrcT, CE->getExprLoc());
+          return true;
+        }
+      }
+
+      Current = ignoreWrappersKeepCasts(CE->getSubExpr());
+      continue;
+    }
+
+    break;
+  }
+
+  return false;
+}
+
+const WidenedValueState *SignExtensionLossChecker::lookupWidenedState(
+    ProgramStateRef State, const MemRegion *Region) const {
+  if (!Region)
+    return nullptr;
+
+  if (const WidenedValueState *WVS = State->get<WidenedRegions>(Region))
+    return WVS;
+  if (const auto *VR = Region->getBaseRegion()->getAs<VarRegion>()) {
+    const VarDecl *VD = VR->getDecl();
+    if (const WidenedValueState *WVS = State->get<WidenedVars>(VD))
+      return WVS;
+    if (const WidenedValueState *WVS = State->get<WidenedBaseVars>(VD))
+      return WVS;
+  }
+  return nullptr;
+}
+
+SignExtensionLossChecker::ReferencedVarInfo
+SignExtensionLossChecker::getReferencedVarInfo(const Expr *E) const {
+  ReferencedVarInfo Info;
+  const Expr *Cur = E;
+  while (Cur) {
+    Cur = Cur->IgnoreParenImpCasts();
+
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(Cur)) {
+      Info.VD = dyn_cast<VarDecl>(DRE->getDecl());
+      return Info;
+    }
+
+    if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(Cur)) {
+      Info.IsSubscriptOrMember = true;
+      Cur = ASE->getBase();
+      continue;
+    }
+
+    if (const auto *ME = dyn_cast<MemberExpr>(Cur)) {
+      Info.IsSubscriptOrMember = true;
+      Cur = ME->getBase();
+      continue;
+    }
+
+    if (const auto *UO = dyn_cast<UnaryOperator>(Cur)) {
+      if (UO->getOpcode() == UO_Deref)
+        break;
+      Cur = UO->getSubExpr();
+      continue;
+    }
+
+    break;
+  }
+
+  return Info;
 }
 
 //===----------------------------------------------------------------------===//
