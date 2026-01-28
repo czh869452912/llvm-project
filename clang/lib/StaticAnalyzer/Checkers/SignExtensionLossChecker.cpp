@@ -132,6 +132,8 @@ private:
   bool isIntegerLiteralOperation(const CastExpr *Cast, CheckerContext &C,
                                  StringRef &OpKind) const;
   bool isIntegerLiteralExpr(const Expr *E) const;
+  bool containsIntegerLiteral(const Expr *E) const;
+  bool containsStmt(const Stmt *Root, const Stmt *Needle) const;
   bool findWideningCastInExpr(const Expr *E, CheckerContext &C,
                               WidenedValueState &Out) const;
   const WidenedValueState *lookupWidenedState(ProgramStateRef State,
@@ -759,6 +761,39 @@ bool SignExtensionLossChecker::isIntegerLiteralExpr(const Expr *E) const {
          isa<CXXBoolLiteralExpr>(Cur);
 }
 
+bool SignExtensionLossChecker::containsIntegerLiteral(const Expr *E) const {
+  if (!E)
+    return false;
+
+  if (isIntegerLiteralExpr(E))
+    return true;
+
+  const Expr *Cur = ignoreWrappers(E);
+  if (!Cur)
+    return false;
+
+  for (const Stmt *Child : Cur->children()) {
+    const auto *ChildExpr = dyn_cast_or_null<Expr>(Child);
+    if (ChildExpr && containsIntegerLiteral(ChildExpr))
+      return true;
+  }
+
+  return false;
+}
+
+bool SignExtensionLossChecker::containsStmt(const Stmt *Root,
+                                            const Stmt *Needle) const {
+  if (!Root || !Needle)
+    return false;
+  if (Root == Needle)
+    return true;
+  for (const Stmt *Child : Root->children()) {
+    if (containsStmt(Child, Needle))
+      return true;
+  }
+  return false;
+}
+
 bool SignExtensionLossChecker::isIntegerLiteralOperation(
     const CastExpr *Cast, CheckerContext &C, StringRef &OpKind) const {
   ASTContext &Ctx = C.getASTContext();
@@ -772,19 +807,37 @@ bool SignExtensionLossChecker::isIntegerLiteralOperation(
     const DynTypedNode &Parent = Parents[0];
 
     if (const auto *CAO = Parent.get<CompoundAssignOperator>()) {
-      if (isIntegerLiteralExpr(CAO->getRHS())) {
+      if (containsIntegerLiteral(CAO->getRHS())) {
         OpKind = "compound assignment with integer literal";
         return true;
       }
-      return false;
+      Node = Parent;
+      continue;
     }
 
     if (const auto *BO = Parent.get<BinaryOperator>()) {
-      if (BO->isAssignmentOp())
-        return false;
+      if (BO->isAssignmentOp()) {
+        Node = Parent;
+        continue;
+      }
 
-      if (isIntegerLiteralExpr(BO->getLHS()) ||
-          isIntegerLiteralExpr(BO->getRHS())) {
+      const Expr *LHS = BO->getLHS();
+      const Expr *RHS = BO->getRHS();
+      const Expr *Sibling = nullptr;
+
+      if (containsStmt(LHS, Cast))
+        Sibling = RHS;
+      else if (containsStmt(RHS, Cast))
+        Sibling = LHS;
+
+      bool HasLiteral = false;
+      if (Sibling)
+        HasLiteral = containsIntegerLiteral(Sibling);
+      else
+        HasLiteral = containsIntegerLiteral(LHS) ||
+                     containsIntegerLiteral(RHS);
+
+      if (HasLiteral) {
         if (BO->isComparisonOp())
           OpKind = "comparison with integer literal";
         else if (BO->isShiftOp())
@@ -799,7 +852,9 @@ bool SignExtensionLossChecker::isIntegerLiteralOperation(
           OpKind = "binary op with integer literal";
         return true;
       }
-      return false;
+
+      Node = Parent;
+      continue;
     }
 
     if (const auto *UO = Parent.get<UnaryOperator>()) {
@@ -807,7 +862,8 @@ bool SignExtensionLossChecker::isIntegerLiteralOperation(
         OpKind = "increment/decrement";
         return true;
       }
-      return false;
+      Node = Parent;
+      continue;
     }
 
     if (Parent.get<ParenExpr>() || Parent.get<ImplicitCastExpr>() ||
